@@ -15,7 +15,7 @@ type Line = {
 type State = { grid: Int8Array; unknown: Int32Array; left: number };
 type Status = 'stable' | 'contradiction' | 'budget';
 
-function solve(width: number, height: number, clues: number[][]): Int8Array {
+function solve(width: number, height: number, clues: number[][], maxWork: number): { grid: Int8Array; work: number } {
   const size = width * height;
   const longest = Math.max(width, height);
   const lines: Line[] = clues.map((runs, id) => {
@@ -46,8 +46,10 @@ function solve(width: number, height: number, clues: number[][]): Int8Array {
   const cover = new Int32Array(longest + 1);
   const empty = new Uint8Array(longest);
   let work = 0;
+  let beta = 0.8;
+  let attemptCap = maxWork;
   // All passes, including weighted passes used for ranking, charge this counter.
-  const mainBudget = 88 * size;
+  const mainBudget = Math.min(88 * size, maxWork);
   const repairBudget = 10 * size;
   let limit = mainBudget;
   let best = new Int8Array(size);
@@ -162,7 +164,7 @@ function solve(width: number, height: number, clues: number[][]): Int8Array {
   function propagate(state: State): Status {
     let head = 0;
     while (head !== tail) {
-      if (work === limit) return 'budget';
+      if (work >= limit) return 'budget';
       const line = queue[head];
       head = (head + 1) % queue.length;
       pending[line] = 0;
@@ -247,7 +249,7 @@ function solve(width: number, height: number, clues: number[][]): Int8Array {
       filled += mass[i];
       if (cells[i]) continue;
       const fraction = Math.max(1e-10, Math.min(1 - 1e-10, filled / waysIn[end]));
-      const message = Math.log(fraction / (1 - fraction)) - incoming[cell];
+      const message = beta * (Math.log(fraction / (1 - fraction)) - incoming[cell]);
       outgoing[cell] = Math.max(-5, Math.min(5, 0.55 * outgoing[cell] + 0.45 * message));
     }
   }
@@ -255,7 +257,7 @@ function solve(width: number, height: number, clues: number[][]): Int8Array {
   function candidates(state: State, count: number): number[] {
     const { grid, unknown } = state;
     const indices: number[] = [];
-    for (let round = 0; round < 4; round++) {
+    for (let round = 0; round < 2; round++) {
       for (let id = 0; id < lines.length && work < limit; id++) {
         if (!unknown[id]) continue;
         work++;
@@ -317,7 +319,8 @@ function solve(width: number, height: number, clues: number[][]): Int8Array {
           continue;
         }
 
-        branch ??= [a.state, b.state];
+        // Branch toward the believed value first: EMPTY first when beliefs lean empty.
+        branch ??= toRow[cell] + toCol[cell] < 0 ? [b.state, a.state] : [a.state, b.state];
       }
       if (state.left < before) continue;
       if (branch) return search(branch[0], depth + 1) ?? search(branch[1], depth + 1);
@@ -365,9 +368,17 @@ function solve(width: number, height: number, clues: number[][]): Int8Array {
     if (propagate(restart) === 'stable') return search(restart, 0);
   }
 
-  const state = fresh();
-  const status = propagate(state);
-  if (status === 'stable') {
+  function runAttempt(cap: number): Int8Array | undefined {
+    attemptCap = cap;
+    limit = Math.min(cap, work + mainBudget);
+    toRow.fill(0);
+    toCol.fill(0);
+    const state = fresh();
+    const status = propagate(state);
+    if (status !== 'stable') {
+      if (status === 'budget') remember(state);
+      return undefined;
+    }
     let answer = search(state, 0);
     if (!answer && size > 2500 && bestLeft <= 0.04 * size) {
       const partial = best;
@@ -376,22 +387,62 @@ function solve(width: number, height: number, clues: number[][]): Int8Array {
         [0, true], [1, true], [2, true],
       ] as const;
       for (const [radius, cross] of neighborhoods) {
-        limit += repairBudget;
+        limit = Math.min(attemptCap, limit + repairBudget);
         answer = repair(partial, radius, cross);
         if (answer) break;
       }
     }
-    return answer ?? best;
+    if (!answer && size > 2500 && bestLeft <= 0.25 * size) {
+      const partial = best;
+      // Half-grid domain-wall repair: clear one half, keep the other coherent domain.
+      const halves: Array<(x: number, y: number) => boolean> = [
+        (_x, y) => y < (height >> 1),
+        (_x, y) => y >= (height >> 1),
+        (x, _y) => x < (width >> 1),
+        (x, _y) => x >= (width >> 1),
+      ];
+      for (const clear of halves) {
+        if (work >= attemptCap) break;
+        limit = Math.min(attemptCap, work + 20 * size);
+        const grid = partial.slice();
+        for (let i = 0; i < size; i++) if (clear(col[i] - height, row[i])) grid[i] = 0;
+        toRow.fill(0);
+        toCol.fill(0);
+        const restart = fresh(grid);
+        if (propagate(restart) === 'stable') {
+          answer = search(restart, 0);
+          if (answer) break;
+        }
+      }
+    }
+    return answer;
   }
-  if (status === 'budget') remember(state);
-  return best;
+
+  // Parameter-diverse attempts: attenuated BP (beta=0.8) first, then the
+  // original unattenuated regime (beta=1.0) as an orthogonal restart.
+  let answer = runAttempt(Math.min(maxWork, 90 * size));
+  if (!answer && size > 2500 && work < maxWork) {
+    beta = 1.0;
+    answer = runAttempt(maxWork);
+  }
+  return { grid: answer ?? best, work };
 }
 
 const input = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const output = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+// Deterministic global work pool across the whole set: puzzles run smallest
+// first, unused work rolls over, and the total can never reach the wall.
+const GLOBAL_WORK_BUDGET = 2_100_000;
+let globalRemaining = GLOBAL_WORK_BUDGET;
+const jobs: Array<{ id: string; width: number; height: number; lines: string[] }> = [];
 for (const id of readdirSync(input).sort()) {
   const lines = readFileSync(join(input, id, 'puzzle.txt'), 'utf8').split('\n');
   const [width, height] = lines[0].trim().split(/\s+/).map(Number);
+  jobs.push({ id, width, height, lines });
+}
+jobs.sort((a, b) => a.width * a.height - b.width * b.height || (a.id < b.id ? -1 : 1));
+for (let jobIndex = 0; jobIndex < jobs.length; jobIndex++) {
+  const { id, width, height, lines } = jobs[jobIndex];
   let grid: Int8Array;
   try {
     const clues = Array.from({ length: height + width }, (_, i) => {
@@ -403,7 +454,13 @@ for (const id of readdirSync(input).sort()) {
       }
       return tokens;
     });
-    grid = solve(width, height, clues);
+    // Reserve a minimum slice (20/cell) for every later puzzle; spend the rest freely.
+    let reserve = 0;
+    for (let j = jobIndex + 1; j < jobs.length; j++) reserve += 20 * jobs[j].width * jobs[j].height;
+    const maxWork = Math.min(200 * width * height, Math.max(20 * width * height, globalRemaining - reserve));
+    const solved = solve(width, height, clues, maxWork);
+    grid = solved.grid;
+    globalRemaining -= solved.work;
   } catch {
     grid = new Int8Array(width * height);
   }
