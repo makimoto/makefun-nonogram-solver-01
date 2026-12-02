@@ -48,7 +48,6 @@ function solve(width: number, height: number, clues: number[][], maxWork: number
   let work = 0;
   let beta = 0.8;
   let attemptCap = maxWork;
-  // All passes, including weighted passes used for ranking, charge this counter.
   const mainBudget = Math.min(88 * size, maxWork);
   const repairBudget = 10 * size;
   let limit = mainBudget;
@@ -108,8 +107,6 @@ function solve(width: number, height: number, clues: number[][], maxWork: number
       blocked[i + 1] = blocked[i] + Number(cells[i] === EMPTY);
     }
 
-    // A vertex records the runs and cells consumed. A run edge also
-    // consumes a separator when another run follows.
     forward[0] = 1;
     for (let run = 0; run <= runs.length; run++) {
       const base = run * stride;
@@ -127,8 +124,6 @@ function solve(width: number, height: number, clues: number[][], maxWork: number
     }
     if (!forward[end]) return false;
 
-    // Edges connecting a reachable prefix to a viable suffix support
-    // their cell values. Range increments mark filled spans.
     backward[end] = 1;
     for (let run = runs.length; run >= 0; run--) {
       const base = run * stride;
@@ -191,9 +186,6 @@ function solve(width: number, height: number, clues: number[][], maxWork: number
   const oddsPrefix = new Float64Array(longest + 1);
   const confidence = new Float64Array(size);
 
-  // Count weighted paths through the same line DAG. The other axis supplies
-  // the incoming odds. Removing those odds from the resulting marginal gives
-  // the line's message back to the other axis.
   function updateBeliefs(state: State, id: number): void {
     const { start, step, length, runs, earliest, latest } = lines[id];
     const stride = length + 1;
@@ -274,8 +266,20 @@ function solve(width: number, height: number, clues: number[][], maxWork: number
       confidence[i] = toRow[i] + toCol[i] + 0.025 * neighbors;
       indices.push(i);
     }
-    indices.sort((a, b) => confidence[b] - confidence[a] || a - b);
-    return indices.slice(0, count);
+    if (count >= indices.length) {
+      indices.sort((a, b) => confidence[b] - confidence[a] || a - b);
+      return indices;
+    }
+    const top: number[] = [];
+    for (const i of indices) {
+      let pos = top.length;
+      while (pos > 0 && (confidence[top[pos - 1]] < confidence[i] || (confidence[top[pos - 1]] === confidence[i] && top[pos - 1] > i))) pos--;
+      if (pos < count) {
+        top.splice(pos, 0, i);
+        if (top.length > count) top.pop();
+      }
+    }
+    return top;
   }
 
   function search(state: State, depth: number): Int8Array | undefined {
@@ -319,7 +323,6 @@ function solve(width: number, height: number, clues: number[][], maxWork: number
           continue;
         }
 
-        // Branch toward the believed value first: EMPTY first when beliefs lean empty.
         branch ??= toRow[cell] + toCol[cell] < 0 ? [b.state, a.state] : [a.state, b.state];
       }
       if (state.left < before) continue;
@@ -344,8 +347,6 @@ function solve(width: number, height: number, clues: number[][], maxWork: number
     return state;
   }
 
-  // A nearly complete dead end can have an earlier wrong guess near the
-  // remaining unknowns. Reopen a neighborhood and validate every line again.
   function repair(partial: Int8Array, radius: number, cross: boolean): Int8Array | undefined {
     const freeRows = new Uint8Array(height);
     const freeCols = new Uint8Array(width);
@@ -394,7 +395,6 @@ function solve(width: number, height: number, clues: number[][], maxWork: number
     }
     if (!answer && size > 2500 && bestLeft <= 0.25 * size) {
       const partial = best;
-      // Half-grid domain-wall repair: clear one half, keep the other coherent domain.
       const halves: Array<(x: number, y: number) => boolean> = [
         (_x, y) => y < (height >> 1),
         (_x, y) => y >= (height >> 1),
@@ -418,8 +418,6 @@ function solve(width: number, height: number, clues: number[][], maxWork: number
     return answer;
   }
 
-  // Parameter-diverse attempts: attenuated BP (beta=0.8) first, then the
-  // original unattenuated regime (beta=1.0) as an orthogonal restart.
   let answer = runAttempt(Math.min(maxWork, 90 * size));
   if (!answer && size > 2500 && work < maxWork) {
     beta = 1.0;
@@ -430,8 +428,6 @@ function solve(width: number, height: number, clues: number[][], maxWork: number
 
 const input = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const output = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-// Deterministic global work pool across the whole set: puzzles run smallest
-// first, unused work rolls over, and the total can never reach the wall.
 const GLOBAL_WORK_BUDGET = 2_100_000;
 let globalRemaining = GLOBAL_WORK_BUDGET;
 const jobs: Array<{ id: string; width: number; height: number; lines: string[] }> = [];
@@ -454,7 +450,6 @@ for (let jobIndex = 0; jobIndex < jobs.length; jobIndex++) {
       }
       return tokens;
     });
-    // Reserve a minimum slice (20/cell) for every later puzzle; spend the rest freely.
     let reserve = 0;
     for (let j = jobIndex + 1; j < jobs.length; j++) reserve += 20 * jobs[j].width * jobs[j].height;
     const maxWork = Math.min(200 * width * height, Math.max(20 * width * height, globalRemaining - reserve));
